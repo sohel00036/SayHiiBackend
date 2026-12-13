@@ -32,6 +32,11 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    // Temporary accounts created by the one-click "Try the live demo" button
+    isDemoGuest: {
+      type: Boolean,
+      default: false,
+    },
   },
   { timestamps: true }
 );

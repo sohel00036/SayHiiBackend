@@ -1,362 +1,207 @@
-import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import { tool } from "@langchain/core/tools";
 import { SystemMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { z } from "zod";
-import mongoose from "mongoose";
 
-import { retrieveRelevantMessages, formatMessagesAsContext } from "./ai.service.js";
-import Task from "../models/task.model.js";
-import Message from "../models/message.model.js";
-import User from "../models/user.model.js";
+import { getChatModel, contentToText } from "./ai.config.js";
+import { resolveContactByName, resolveGroupByName, resolveConversation } from "./context.service.js";
+import { summarizeConversation, extractTasks, generateReplyDrafts, answerQuestion } from "./copilot.service.js";
 
 /**
- * Phase 3 AI Agent Service for SayHii.
- * Uses LangChain's ChatGoogleGenerativeAI with tool binding to orchestrate:
- *  1. Conversation summarization
- *  2. Action item / task extraction
- *  3. Style-aware draft reply generation
+ * SayHii AI Agent (tool-calling loop).
  *
- * The agent decides which tool(s) to invoke based on the user's plain-language request.
- * Reuses the shared retrieveRelevantMessages helper from ai.service.js.
+ * The model plans which skill(s) to call for a free-form instruction, can chain
+ * several (e.g. "summarize my chat with Rahul and draft a reply"), and the
+ * structured results (drafts, tasks, sources) are returned to the UI directly —
+ * the model never re-writes them, so drafts stay clean.
+ *
+ * Phase 2 replaces this loop with a LangGraph supervisor + specialist agents.
  */
 
+const MAX_ROUNDS = 3;
+
 /**
- * Helper to get ChatGoogleGenerativeAI model instance for LangChain.
+ * Tools are created per request so they close over the user and the active conversation.
+ * `artifacts` collects structured outputs for the API response.
  */
-function getModel() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is missing from environment variables.");
+function createTools({ userId, userName, activeConversation, artifacts }) {
+  // Resolve which conversation a tool call is about:
+  // explicit contact/group name from the model, otherwise the chat the user has open.
+  async function pickConversation({ contactName, groupName }) {
+    if (groupName) {
+      const g = await resolveGroupByName(userId, groupName);
+      if (g) return resolveConversation({ userId, groupId: g.id });
+    }
+    if (contactName) {
+      const sameAsActive = activeConversation && activeConversation.name.toLowerCase().includes(contactName.toLowerCase());
+      if (sameAsActive) return activeConversation;
+      const c = await resolveContactByName(userId, contactName);
+      if (c) return resolveConversation({ userId, contactId: c.id });
+      const g = await resolveGroupByName(userId, contactName);
+      if (g) return resolveConversation({ userId, groupId: g.id });
+    }
+    return activeConversation;
   }
-  return new ChatGoogleGenerativeAI({
-    model: "gemini-2.5-flash",
-    apiKey,
-  });
-}
 
-/**
- * Resolves a contact name to their MongoDB ObjectId by fuzzy-matching fullName.
- * Returns null if no match found.
- */
-async function resolveContactId(contactName) {
-  if (!contactName || !contactName.trim()) return null;
-  try {
-    const user = await User.findOne({
-      fullName: { $regex: new RegExp(contactName.trim(), "i") },
-    }).select("_id");
-    return user?._id?.toString() || null;
-  } catch {
-    return null;
-  }
-}
+  const target = {
+    contactName: z.string().optional().describe("Person's name, only if the user names someone other than the open chat."),
+    groupName: z.string().optional().describe("Group name, only if the user names a group other than the open chat."),
+  };
 
-/**
- * Creates the 3 tools scoped to a specific user context.
- * Each tool receives userId, userName, and defaultTargetUserId via closure.
- */
-function createTools(userId, userName, defaultTargetUserId = null) {
-  // -------------------------------------------------------------------
-  // Tool 1: Summarize Conversation
-  // -------------------------------------------------------------------
-  const summarizeConversation = tool(
-    async ({ contactName, timeframeDays, customFocus }) => {
-      try {
-        let contactObjId = defaultTargetUserId;
-        if (contactName) {
-          const resolved = await resolveContactId(contactName);
-          if (resolved) contactObjId = resolved;
-        }
-
-        const messages = await retrieveRelevantMessages({
-          userId,
-          query: customFocus || (contactName ? `conversation with ${contactName}` : "recent chat history key points"),
-          limit: 35,
-          contactId: contactObjId,
-        });
-
-        if (!messages || messages.length === 0) {
-          return `No relevant messages found to summarize ${contactName ? `for contact "${contactName}"` : "in your chat history"}.`;
-        }
-
-        const contextText = formatMessagesAsContext(messages);
-        const model = getModel();
-
-        const prompt = `You are a conversation summarization expert. Below is a set of past messages involving user "${userName}".
-${contactName ? `Specific Contact requested: ${contactName}` : ""}
-${customFocus ? `User Focus: ${customFocus}` : ""}
-
-MESSAGES:
-${contextText}
-
-Generate a clear, beautifully structured summary with:
-1. Executive Summary (2-3 sentences)
-2. Main Discussion Topics (bullet points)
-3. Key Decisions Made (bullet points if any)
-4. Key Action Items / Follow-ups (if any)
-
-Format using markdown with emoji headers.`;
-
-        const res = await model.invoke(prompt);
-        return typeof res.content === "string" ? res.content : JSON.stringify(res.content);
-      } catch (err) {
-        console.error("Error in summarizeConversation tool:", err);
-        return `Failed to summarize conversation: ${err.message}`;
-      }
+  const summarize = tool(
+    async ({ contactName, groupName, focus, timeframeDays }) => {
+      const conversation = await pickConversation({ contactName, groupName });
+      if (!conversation) return "No conversation selected. Ask the user which chat to summarize.";
+      const result = await summarizeConversation({ userId, userName, conversation, focus, sinceDays: timeframeDays });
+      artifacts.summary = result.summary;
+      artifacts.conversation = conversation;
+      return result.markdown;
     },
     {
       name: "summarize_conversation",
-      description: "Summarize a conversation or chat thread with a specific contact or across recent chats. Generates key takeaways, topics, decisions, and action items.",
+      description: "Catch the user up on a chat: overview, key points, decisions and questions waiting for them.",
       schema: z.object({
-        contactName: z.string().optional().describe("Name of contact to summarize chat with"),
-        timeframeDays: z.number().optional().describe("Number of days back to look"),
-        customFocus: z.string().optional().describe("Specific topic or question to focus summary on"),
+        ...target,
+        focus: z.string().optional().describe("A topic to focus the summary on."),
+        timeframeDays: z.number().optional().describe("Only include messages from the last N days."),
       }),
     }
   );
 
-  // -------------------------------------------------------------------
-  // Tool 2: Extract Action Items & Tasks
-  // -------------------------------------------------------------------
-  const extractActionItems = tool(
-    async ({ contactName }) => {
-      try {
-        let contactObjId = defaultTargetUserId;
-        if (contactName) {
-          const resolved = await resolveContactId(contactName);
-          if (resolved) contactObjId = resolved;
-        }
-
-        const messages = await retrieveRelevantMessages({
-          userId,
-          query: "action items tasks follow-up assignments promises deadlines due dates meeting schedules",
-          limit: 30,
-          contactId: contactObjId,
-        });
-
-        if (!messages || messages.length === 0) {
-          return "No recent messages containing potential action items or tasks were found.";
-        }
-
-        const contextText = formatMessagesAsContext(messages);
-        const model = getModel();
-
-        const prompt = `You are an action-item extraction AI. Analyze these messages involving "${userName}" and identify concrete tasks, commitments, requests, or action items.
-
-MESSAGES:
-${contextText}
-
-Return a JSON ARRAY of tasks ONLY inside a \`\`\`json block. Each task object MUST have:
-- "title": concise task title
-- "description": details or context from the chat
-- "dueDate": deadline if mentioned or implied (e.g. "Tomorrow", "Next Monday"), or null
-- "assignee": who is assigned or responsible (e.g. "${userName}" or contact name), or null
-- "priority": "high", "medium", or "low"
-- "sourceConversation": string describing sender/receiver involved (e.g. "Rahul")
-
-If no clear tasks exist, return an empty array [].`;
-
-        const res = await model.invoke(prompt);
-        const rawText = typeof res.content === "string" ? res.content : JSON.stringify(res.content);
-
-        let extractedTasks = [];
-        const jsonMatch = rawText.match(/```(?:json)?\s*([\s\S]*?)\s*```/i) || [null, rawText];
-        try {
-          extractedTasks = JSON.parse(jsonMatch[1].trim());
-        } catch {
-          extractedTasks = [];
-        }
-
-        const savedTasks = [];
-        if (Array.isArray(extractedTasks) && extractedTasks.length > 0) {
-          for (const item of extractedTasks) {
-            if (!item.title) continue;
-            const priorityVal = (item.priority || "medium").toLowerCase();
-            const newTask = new Task({
-              userId: new mongoose.Types.ObjectId(userId),
-              title: item.title,
-              description: item.description || "",
-              dueDate: item.dueDate ? String(item.dueDate) : null,
-              assignee: item.assignee || null,
-              priority: ["high", "medium", "low"].includes(priorityVal) ? priorityVal : "medium",
-              sourceConversation: item.sourceConversation || contactName || "Chat History",
-            });
-            await newTask.save();
-            savedTasks.push(newTask);
-          }
-        }
-
-        if (savedTasks.length === 0) {
-          return "Analyzed recent chats: No new actionable tasks or commitments were detected.";
-        }
-
-        let summaryText = `Successfully extracted and saved ${savedTasks.length} action item(s) to your Task Manager:\n\n`;
-        savedTasks.forEach((t, i) => {
-          summaryText += `${i + 1}. **${t.title}** ${t.dueDate ? `(Due: ${t.dueDate})` : ""} [Priority: ${t.priority.toUpperCase()}]\n   *${t.description}*\n`;
-        });
-
-        return summaryText;
-      } catch (err) {
-        console.error("Error in extractActionItems tool:", err);
-        return `Failed to extract action items: ${err.message}`;
-      }
+  const findTasks = tool(
+    async ({ contactName, groupName }) => {
+      const conversation = await pickConversation({ contactName, groupName });
+      if (!conversation) return "No conversation selected. Ask the user which chat to scan for tasks.";
+      const result = await extractTasks({ userId, userName, conversation });
+      artifacts.tasks = [...(artifacts.tasks || []), ...result.tasks];
+      artifacts.conversation = conversation;
+      return result.markdown;
     },
     {
       name: "extract_action_items",
-      description: "Extract action items, promises, assignments, and tasks from chat history and automatically save them to the user's task manager.",
-      schema: z.object({
-        contactName: z.string().optional().describe("Optional contact name to limit task extraction to"),
-      }),
+      description: "Find tasks, promises and deadlines in a chat and save new ones to the user's task list.",
+      schema: z.object(target),
     }
   );
 
-  // -------------------------------------------------------------------
-  // Tool 3: Draft Reply Assistant
-  // -------------------------------------------------------------------
-  const draftReply = tool(
-    async ({ contactName, topic, context }) => {
-      try {
-        let contactObjId = defaultTargetUserId;
-        if (contactName) {
-          const resolved = await resolveContactId(contactName);
-          if (resolved) contactObjId = resolved;
-        }
-
-        const recentMessages = await retrieveRelevantMessages({
-          userId,
-          query: topic || (contactName ? `messages with ${contactName}` : "recent conversation"),
-          limit: 25,
-          contactId: contactObjId,
-        });
-
-        // Also fetch user's past sent messages to analyze writing style
-        const userSentMessages = await Message.find({
-          senderId: new mongoose.Types.ObjectId(userId),
-        })
-          .sort({ createdAt: -1 })
-          .limit(20)
-          .lean();
-
-        const chatContextText = formatMessagesAsContext(recentMessages);
-        const styleSampleText = userSentMessages.map((m) => `"${m.text}"`).join("\n");
-
-        const model = getModel();
-        const prompt = `You are a Smart Reply Assistant. You are drafting a response on behalf of "${userName}".
-
-TARGET CONVERSATION CONTEXT:
-${chatContextText || "No previous messages found."}
-
-USER'S PAST WRITING STYLE SAMPLES:
-${styleSampleText || "Friendly, polite, concise."}
-
-USER'S DRAFT INSTRUCTION / INTENT:
-${context || topic || "Draft a helpful response"}
-
-TASK:
-Write a natural, well-formatted draft reply that:
-1. Matches "${userName}"'s tone, casing, punctuation style, and message length
-2. Directly addresses the last message/question in the conversation context
-3. Incorporates any user intent provided
-
-OUTPUT ONLY THE DRAFT TEXT so it can be inserted directly into the user's chat message input box. Do not add quotes around the whole text or prefix with "Draft:".`;
-
-        const res = await model.invoke(prompt);
-        return typeof res.content === "string" ? res.content.trim() : JSON.stringify(res.content);
-      } catch (err) {
-        console.error("Error in draftReply tool:", err);
-        return `Failed to draft reply: ${err.message}`;
-      }
+  const draft = tool(
+    async ({ contactName, groupName, instruction }) => {
+      const conversation = await pickConversation({ contactName, groupName });
+      if (!conversation) return "No conversation selected. Ask the user who the reply is for.";
+      const result = await generateReplyDrafts({ userId, userName, conversation, mode: "suggest", instruction });
+      artifacts.drafts = result.drafts;
+      artifacts.replyingTo = result.replyingTo;
+      artifacts.conversation = conversation;
+      return `Prepared ${result.drafts.length} reply options for ${conversation.name}${
+        result.replyingTo ? ` answering: "${result.replyingTo.text}"` : ""
+      }. They are shown to the user as cards; do not repeat them.`;
     },
     {
       name: "draft_reply",
-      description: "Draft a reply message that matches the user's personal writing style based on conversation history.",
+      description: "Write 3 reply options (casual, friendly, professional) in the user's own style.",
       schema: z.object({
-        contactName: z.string().optional().describe("Name of the contact to draft a reply to"),
-        topic: z.string().optional().describe("Topic or specific thing the reply should address"),
-        context: z.string().optional().describe("Additional context about what the reply should say"),
+        ...target,
+        instruction: z.string().optional().describe("What the reply should say or do, e.g. 'politely decline', 'say yes to Friday'."),
       }),
     }
   );
 
-  return [summarizeConversation, extractActionItems, draftReply];
+  const ask = tool(
+    async ({ question, contactName, groupName, searchAllChats }) => {
+      const conversation = searchAllChats ? null : await pickConversation({ contactName, groupName });
+      const result = await answerQuestion({ userId, userName, conversation, question });
+      artifacts.sources = [...(artifacts.sources || []), ...result.sources];
+      return result.answer;
+    },
+    {
+      name: "answer_question",
+      description: "Answer a question about what was said in chats (facts, dates, plans, who said what).",
+      schema: z.object({
+        question: z.string().describe("The question to answer, rewritten to be self-contained."),
+        ...target,
+        searchAllChats: z.boolean().optional().describe("True if the question is about all chats rather than one conversation."),
+      }),
+    }
+  );
+
+  return [summarize, findTasks, draft, ask];
 }
 
 /**
- * Runs the AI agent with the user's query.
- * The agent autonomously decides which tool(s) to invoke via model.bindTools.
- *
- * @param {string} userId - Authenticated user's ObjectId string
- * @param {string} userName - Authenticated user's display name
- * @param {string} query - User's natural-language request
- * @param {string|null} targetUserId - Active chat target user ObjectId if available
- * @returns {Promise<object>} Agent result with action, toolUsed, and response
+ * Runs the agent.
+ * @returns {Promise<object>} { action, toolsUsed, response, drafts?, replyingTo?, tasks?, summary?, sources?, steps }
  */
-export async function runAgent(userId, userName, query, targetUserId = null) {
-  const model = getModel();
-  const tools = createTools(userId, userName, targetUserId);
+export async function runAgent({ userId, userName, query, activeConversation = null }) {
+  const artifacts = {};
+  const tools = createTools({ userId, userName, activeConversation, artifacts });
   const toolsByName = Object.fromEntries(tools.map((t) => [t.name, t]));
 
-  const modelWithTools = model.bindTools(tools);
+  const model = getChatModel({ temperature: 0.2 });
+  // First turn must pick a tool (no more keyword fallbacks); later turns may finish.
+  const firstTurnModel = model.bindTools(tools, { tool_choice: "any" });
+  const laterTurnModel = model.bindTools(tools);
 
-  const systemMessage = new SystemMessage(
-    `You are SayHii AI Agent, an intelligent assistant embedded in the SayHii messaging app.
-You help user "${userName}" with their chat conversations. You have 3 capabilities:
-1. summarize_conversation: Summarize conversations or threads.
-2. extract_action_items: Extract tasks/to-dos and automatically save them to the user's task manager.
-3. draft_reply: Draft a reply matching the user's writing style.
+  const messages = [
+    new SystemMessage(`You are SayHii Copilot, an AI agent inside the SayHii messaging app, working for ${userName}.
+${activeConversation ? `${userName} currently has ${activeConversation.type === "group" ? `the group "${activeConversation.name}"` : `the chat with ${activeConversation.name}`} open. Unless they name someone else, requests are about this chat.` : `${userName} has no chat open; ask-type questions should search all chats.`}
+Use the tools to act. You can call several tools, one after another, when a request needs it.
+After the tools finish, reply with one or two short sentences. Never repeat drafted replies; the app shows them as cards.`),
+    new HumanMessage(query),
+  ];
 
-Select and call the appropriate tool for the user's request.`
-  );
+  const steps = [];
+  let finalText = "";
 
-  const messages = [systemMessage, new HumanMessage(query)];
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    const response = await (round === 0 ? firstTurnModel : laterTurnModel).invoke(messages);
+    messages.push(response);
 
-  let response = await modelWithTools.invoke(messages);
-  messages.push(response);
+    if (!response.tool_calls?.length) {
+      finalText = contentToText(response.content);
+      break;
+    }
 
-  let primaryToolUsed = null;
-
-  if (response.tool_calls && response.tool_calls.length > 0) {
-    for (const toolCall of response.tool_calls) {
-      const selectedTool = toolsByName[toolCall.name];
-      primaryToolUsed = toolCall.name;
-      if (selectedTool) {
-        const toolResultString = await selectedTool.invoke(toolCall.args);
-        messages.push(
-          new ToolMessage({
-            tool_call_id: toolCall.id,
-            name: toolCall.name,
-            content: typeof toolResultString === "string" ? toolResultString : JSON.stringify(toolResultString),
-          })
-        );
+    for (const call of response.tool_calls) {
+      const selected = toolsByName[call.name];
+      let output;
+      try {
+        output = selected ? await selected.invoke(call.args) : `Unknown tool ${call.name}`;
+      } catch (error) {
+        console.error(`Agent tool ${call.name} failed:`, error);
+        output = `The ${call.name} tool failed: ${error.message}`;
       }
+      const outputText = typeof output === "string" ? output : contentToText(output?.content ?? output);
+      steps.push({ tool: call.name, args: call.args, output: outputText });
+      messages.push(new ToolMessage({ tool_call_id: call.id, name: call.name, content: outputText }));
     }
 
-    const finalResponse = await modelWithTools.invoke(messages);
-    response = finalResponse;
-  } else {
-    // If no tool was invoked directly by LLM function call, fallback based on intent
-    const lowerQ = query.toLowerCase();
-    let fallbackToolName = "summarize_conversation";
-    if (lowerQ.includes("task") || lowerQ.includes("todo") || lowerQ.includes("action item") || lowerQ.includes("assign")) {
-      fallbackToolName = "extract_action_items";
-    } else if (lowerQ.includes("draft") || lowerQ.includes("reply") || lowerQ.includes("respond") || lowerQ.includes("write")) {
-      fallbackToolName = "draft_reply";
-    }
-
-    const fallbackTool = toolsByName[fallbackToolName];
-    primaryToolUsed = fallbackToolName;
-    if (fallbackTool) {
-      const toolResultString = await fallbackTool.invoke({});
-      messages.push(new HumanMessage(`Tool execution output:\n${toolResultString}`));
-      const finalResponse = await modelWithTools.invoke(messages);
-      response = finalResponse;
+    // A single-step request is already complete: return the tool result as-is instead of
+    // paying for another LLM round-trip to paraphrase it (drafts get a caption below).
+    if (round === 0 && steps.length === 1) {
+      finalText = steps[0].tool === "draft_reply" ? "" : steps[0].output;
+      break;
     }
   }
 
-  const finalContent = typeof response.content === "string" ? response.content : JSON.stringify(response.content);
+  if (!finalText) {
+    finalText = artifacts.drafts?.length
+      ? `Here are ${artifacts.drafts.length} reply options${artifacts.conversation ? ` for ${artifacts.conversation.name}` : ""}. Pick one to put it in your message box.`
+      : steps.map((s) => s.output).join("\n\n");
+  }
 
+  const toolsUsed = [...new Set(steps.map((s) => s.tool))];
   return {
-    action: primaryToolUsed || "ai_agent",
-    toolUsed: primaryToolUsed,
-    response: finalContent,
+    action: toolsUsed.length === 1 ? toolsUsed[0] : toolsUsed.length ? "multi_step" : "answer",
+    toolUsed: toolsUsed[0] || null,
+    toolsUsed,
+    response: finalText,
+    drafts: artifacts.drafts || null,
+    replyingTo: artifacts.replyingTo || null,
+    tasks: artifacts.tasks || null,
+    summary: artifacts.summary || null,
+    sources: artifacts.sources || null,
+    conversation: artifacts.conversation
+      ? { type: artifacts.conversation.type, id: artifacts.conversation.id, name: artifacts.conversation.name }
+      : null,
+    steps: steps.map((s) => ({ tool: s.tool, args: s.args })),
   };
 }

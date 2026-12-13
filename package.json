@@ -5,7 +5,8 @@
   "main": "src/index.js",
   "scripts": {
     "dev": "nodemon src/index.js",
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "create-vector-index": "node src/scripts/createVectorIndex.js"
   },
   "keywords": [],
   "author": "",
@@ -28,6 +29,7 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "nodemon": "^3.1.7"
+    "chokidar": "^6.0.1",
+    "nodemon": "^3.1.14"
   }
 }

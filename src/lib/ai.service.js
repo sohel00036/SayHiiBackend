@@ -1,28 +1,25 @@
 import { GoogleGenAI } from "@google/genai";
 import mongoose from "mongoose";
 import Message from "../models/message.model.js";
+import Group from "../models/group.model.js";
+import { BOT_USER_ID } from "./constants.js";
+import { getGeminiApiKey, GEMINI_MODEL } from "./ai.config.js";
 
 /**
- * Dedicated AI Service Module for SayHii.
- * Handles interaction with Google Gemini API.
- * Phase 1: Direct Gemini reply & token streaming.
- * Phase 2: Gemini Embeddings (gemini-embedding-001, 768 dim) & RAG search answer generation.
- * Phase 3: Shared retrieval helper for agent tools.
+ * Low-level AI service for SayHii.
+ *  - SayHii AI bot replies (streaming)
+ *  - Gemini embeddings (gemini-embedding-001, 768 dim)
+ *  - Semantic message search across all of a user's chats
  */
 
-const BOT_SYSTEM_INSTRUCTION = `You are SayHii AI, a friendly, helpful, and concise AI assistant embedded inside the SayHii real-time messaging application. 
+const BOT_SYSTEM_INSTRUCTION = `You are SayHii AI, a friendly, helpful, and concise AI assistant embedded inside the SayHii real-time messaging application.
 Respond in clear, conversational markdown. Keep replies helpful and well-formatted.`;
 
-/**
- * Helper to get initialized GoogleGenAI client instance
- */
 function getAIClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is missing from environment variables.");
-  }
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({ apiKey: getGeminiApiKey() });
 }
+
+const modelName = () => process.env.GEMINI_MODEL || GEMINI_MODEL;
 
 /**
  * Formats database conversation history into Gemini API contents structure.
@@ -50,29 +47,6 @@ export function formatConversationForGemini(conversationHistory = [], newUserMes
 }
 
 /**
- * Generates a full AI reply string from Gemini API.
- */
-export async function generateAIReply(conversationHistory = [], newUserMessage = "", botUserId = "") {
-  try {
-    const ai = getAIClient();
-    const contents = formatConversationForGemini(conversationHistory, newUserMessage, botUserId);
-
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents,
-      config: {
-        systemInstruction: BOT_SYSTEM_INSTRUCTION,
-      },
-    });
-
-    return response.text || "I'm sorry, I couldn't process your request.";
-  } catch (error) {
-    console.error("Error in generateAIReply:", error.message);
-    throw error;
-  }
-}
-
-/**
  * Generates a streaming AI reply from Gemini API.
  */
 export async function generateAIReplyStream(conversationHistory = [], newUserMessage = "", botUserId = "", onChunk = null) {
@@ -81,7 +55,7 @@ export async function generateAIReplyStream(conversationHistory = [], newUserMes
     const contents = formatConversationForGemini(conversationHistory, newUserMessage, botUserId);
 
     const responseStream = await ai.models.generateContentStream({
-      model: "gemini-2.5-flash",
+      model: modelName(),
       contents,
       config: {
         systemInstruction: BOT_SYSTEM_INSTRUCTION,
@@ -129,216 +103,125 @@ export async function generateEmbedding(text) {
   }
 }
 
-/**
- * Generates a grounded RAG answer based strictly on retrieved chat history context.
- * @param {string} query - User's search question
- * @param {Array} matchingMessages - List of retrieved source messages
- * @returns {Promise<string>} Grounded answer
- */
-export async function generateRAGAnswer(query, matchingMessages = []) {
-  try {
-    const ai = getAIClient();
-
-    const contextText = matchingMessages
-      .map((msg, idx) => {
-        const sender = msg.sender?.fullName || "User";
-        const receiver = msg.receiver?.fullName || "User";
-        const dateStr = msg.createdAt ? new Date(msg.createdAt).toLocaleString() : "Unknown date";
-        return `[Message ${idx + 1}] (${dateStr}) ${sender} to ${receiver}: "${msg.text}"`;
-      })
-      .join("\n");
-
-    const prompt = `You are SayHii Chat Assistant. Answer the user's question ONLY based on the past chat context provided below. 
-If the information needed to answer the question is not present in the chat messages, explicitly state: "I couldn't find any relevant information in your chat history to answer this question."
-
-Chat Context:
-${contextText || "No matching chat messages found."}
-
-User Question: ${query}`;
-
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-    });
-
-    return response.text || "I couldn't find any relevant information in your chat history to answer this question.";
-  } catch (error) {
-    console.error("Error in generateRAGAnswer:", error.message);
-    throw error;
+function cosineSimilarity(a, b) {
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
   }
+  if (!normA || !normB) return 0;
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
-/**
- * Shared retrieval helper: performs vector search with fallback to recent messages.
- * Reused by both the Phase 2 RAG search endpoint and Phase 3 agent tools.
- * @param {string} userId - The authenticated user's ObjectId string
- * @param {string} query - Natural-language query to embed and search
- * @param {object} options - Optional overrides
- * @param {number} options.vectorLimit - Number of vector search results (default 8)
- * @param {number} options.fallbackLimit - Number of fallback recent messages (default 15)
- * @param {string} options.contactId - If provided, restrict search to conversation with this user
- * @returns {Promise<Array>} Matching messages with sender/receiver populated
- */
-export async function retrieveRelevantMessages(arg1, arg2, arg3 = {}) {
-  let userId, query, options;
-  if (typeof arg1 === "object" && arg1 !== null && arg1.userId) {
-    userId = arg1.userId;
-    query = arg1.query;
-    options = {
-      vectorLimit: arg1.limit || arg1.vectorLimit || 8,
-      fallbackLimit: arg1.fallbackLimit || arg1.limit || 15,
-      contactId: arg1.contactId || null,
-    };
-  } else {
-    userId = arg1;
-    query = arg2;
-    options = arg3;
-  }
+const SENDER_RECEIVER_LOOKUP = [
+  { $lookup: { from: "users", localField: "senderId", foreignField: "_id", as: "sender" } },
+  { $unwind: { path: "$sender", preserveNullAndEmptyArrays: true } },
+  { $lookup: { from: "users", localField: "receiverId", foreignField: "_id", as: "receiver" } },
+  { $unwind: { path: "$receiver", preserveNullAndEmptyArrays: true } },
+  { $lookup: { from: "groups", localField: "groupId", foreignField: "_id", as: "group" } },
+  { $unwind: { path: "$group", preserveNullAndEmptyArrays: true } },
+  {
+    $project: {
+      _id: 1,
+      text: 1,
+      image: 1,
+      senderId: 1,
+      receiverId: 1,
+      groupId: 1,
+      createdAt: 1,
+      score: 1,
+      "sender.fullName": 1,
+      "sender.profilePic": 1,
+      "receiver.fullName": 1,
+      "group.name": 1,
+    },
+  },
+];
 
-  const { vectorLimit = 8, fallbackLimit = 15, contactId = null } = options;
+/**
+ * Semantic search across every chat the user can see (DMs + groups they belong to),
+ * excluding conversations with the AI bot.
+ *
+ * Strategy (most to least preferred):
+ *  1. Atlas $vectorSearch on "vector_index" (fast, needs the Atlas index; see scripts/createVectorIndex.js)
+ *  2. In-app cosine similarity over stored embeddings (works without any Atlas index)
+ *  3. Most recent messages (only when no embeddings exist at all)
+ *
+ * @returns {Promise<{ messages: Array, retrieval: "atlas-vector" | "local-vector" | "recent" }>}
+ */
+export async function searchMessages({ userId, query, limit = 12 }) {
+  const userObjId = new mongoose.Types.ObjectId(userId.toString());
+  const botObjId = new mongoose.Types.ObjectId(BOT_USER_ID);
+  const groupIds = (await Group.find({ members: userObjId }).select("_id").lean()).map((g) => g._id);
+
+  const scopeFilter = {
+    $or: [
+      { senderId: userObjId, receiverId: { $ne: botObjId } },
+      { receiverId: userObjId, senderId: { $ne: botObjId } },
+      ...(groupIds.length ? [{ groupId: { $in: groupIds } }] : []),
+    ],
+  };
 
   const queryVector = await generateEmbedding(query);
-  let matchingMessages = [];
 
-  // Build filter scoped to this user's conversations
-  const userObjId = new mongoose.Types.ObjectId(userId);
-
-  if (queryVector && queryVector.length > 0) {
+  // 1. Atlas vector search
+  if (queryVector?.length) {
     try {
-      const vectorFilter = contactId
-        ? {
-            $and: [
-              {
-                $or: [
-                  { senderId: userObjId, receiverId: new mongoose.Types.ObjectId(contactId) },
-                  { senderId: new mongoose.Types.ObjectId(contactId), receiverId: userObjId },
-                ],
-              },
-            ],
-          }
-        : {
-            $or: [
-              { senderId: userObjId },
-              { receiverId: userObjId },
-            ],
-          };
-
-      const pipeline = [
+      const results = await Message.aggregate([
         {
           $vectorSearch: {
             index: "vector_index",
             path: "embedding",
             queryVector,
-            numCandidates: 100,
-            limit: vectorLimit,
-            filter: vectorFilter,
+            numCandidates: 150,
+            limit,
+            filter: scopeFilter,
           },
         },
-        {
-          $lookup: {
-            from: "users",
-            localField: "senderId",
-            foreignField: "_id",
-            as: "sender",
-          },
-        },
-        { $unwind: { path: "$sender", preserveNullAndEmptyArrays: true } },
-        {
-          $lookup: {
-            from: "users",
-            localField: "receiverId",
-            foreignField: "_id",
-            as: "receiver",
-          },
-        },
-        { $unwind: { path: "$receiver", preserveNullAndEmptyArrays: true } },
-        {
-          $project: {
-            _id: 1,
-            text: 1,
-            senderId: 1,
-            receiverId: 1,
-            createdAt: 1,
-            "sender.fullName": 1,
-            "sender.profilePic": 1,
-            "receiver.fullName": 1,
-          },
-        },
-      ];
+        { $addFields: { score: { $meta: "vectorSearchScore" } } },
+        ...SENDER_RECEIVER_LOOKUP,
+      ]);
+      if (results.length > 0) return { messages: results, retrieval: "atlas-vector" };
+    } catch (error) {
+      console.warn("Atlas vector search unavailable, using in-app similarity:", error.message);
+    }
 
-      matchingMessages = await Message.aggregate(pipeline);
-    } catch (vectorSearchError) {
-      console.warn("Atlas vector search notice (index might be building):", vectorSearchError.message);
+    // 2. In-app cosine similarity over the user's most recent embedded messages
+    const candidates = (
+      await Message.find({ ...scopeFilter, embedding: { $exists: true } })
+        .select({ _id: 1, embedding: 1 })
+        .sort({ createdAt: -1 })
+        .limit(1000)
+        .lean()
+    ).filter((m) => Array.isArray(m.embedding) && m.embedding.length > 0);
+
+    if (candidates.length > 0) {
+      const top = candidates
+        .map((m) => ({ _id: m._id, score: cosineSimilarity(queryVector, m.embedding) }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit);
+
+      const scoreById = new Map(top.map((t) => [t._id.toString(), t.score]));
+      const docs = await Message.aggregate([
+        { $match: { _id: { $in: top.map((t) => t._id) } } },
+        ...SENDER_RECEIVER_LOOKUP,
+      ]);
+      docs.forEach((d) => (d.score = scoreById.get(d._id.toString()) || 0));
+      docs.sort((a, b) => b.score - a.score);
+      return { messages: docs, retrieval: "local-vector" };
     }
   }
 
-  // Fallback: recent messages if vector search returned nothing
-  if (!matchingMessages || matchingMessages.length === 0) {
-    const fallbackMatch = contactId
-      ? {
-          $or: [
-            { senderId: userObjId, receiverId: new mongoose.Types.ObjectId(contactId) },
-            { senderId: new mongoose.Types.ObjectId(contactId), receiverId: userObjId },
-          ],
-          text: { $exists: true, $ne: "" },
-        }
-      : {
-          $or: [{ senderId: userObjId }, { receiverId: userObjId }],
-          text: { $exists: true, $ne: "" },
-        };
-
-    matchingMessages = await Message.aggregate([
-      { $match: fallbackMatch },
-      { $sort: { createdAt: -1 } },
-      { $limit: fallbackLimit },
-      {
-        $lookup: {
-          from: "users",
-          localField: "senderId",
-          foreignField: "_id",
-          as: "sender",
-        },
-      },
-      { $unwind: { path: "$sender", preserveNullAndEmptyArrays: true } },
-      {
-        $lookup: {
-          from: "users",
-          localField: "receiverId",
-          foreignField: "_id",
-          as: "receiver",
-        },
-      },
-      { $unwind: { path: "$receiver", preserveNullAndEmptyArrays: true } },
-      {
-        $project: {
-          _id: 1,
-          text: 1,
-          senderId: 1,
-          receiverId: 1,
-          createdAt: 1,
-          "sender.fullName": 1,
-          "sender.profilePic": 1,
-          "receiver.fullName": 1,
-        },
-      },
-    ]);
-  }
-
-  return matchingMessages;
-}
-
-/**
- * Formats retrieved messages into a human-readable context string for LLM prompts.
- * @param {Array} messages - Messages with populated sender/receiver
- * @returns {string} Formatted context
- */
-export function formatMessagesAsContext(messages = []) {
-  return messages
-    .map((msg, idx) => {
-      const sender = msg.sender?.fullName || "User";
-      const receiver = msg.receiver?.fullName || "User";
-      const dateStr = msg.createdAt ? new Date(msg.createdAt).toLocaleString() : "Unknown date";
-      return `[Message ${idx + 1}] (${dateStr}) ${sender} to ${receiver}: "${msg.text}"`;
-    })
-    .join("\n");
+  // 3. Recent messages
+  const recent = await Message.aggregate([
+    { $match: { ...scopeFilter, text: { $exists: true, $ne: "" } } },
+    { $sort: { createdAt: -1 } },
+    { $limit: limit },
+    ...SENDER_RECEIVER_LOOKUP,
+  ]);
+  return { messages: recent, retrieval: "recent" };
 }

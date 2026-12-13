@@ -6,21 +6,24 @@ import cloudinary from "../lib/cloudinary.js";
 import { getReceiverSocketId, io } from "../lib/socket.js";
 import { BOT_USER_ID } from "../lib/constants.js";
 import { generateAIReplyStream, generateEmbedding } from "../lib/ai.service.js";
-import { checkAndIncrementAiQuota } from "../middleware/aiQuota.middleware.js";
+import { checkAndIncrementAiQuota, refundAiQuota } from "../middleware/aiQuota.middleware.js";
 
 export const getUsersForSidebar = async (req, res) => {
   try {
     const loggedInUserId = req.user._id;
     const loggedInObjId = new mongoose.Types.ObjectId(loggedInUserId);
 
-    // 1. Fetch all users except logged-in user
-    const users = await User.find({ _id: { $ne: loggedInUserId } }).select("-password").lean();
+    // 1. Fetch all users except logged-in user (temporary demo guests are never listed)
+    const users = await User.find({ _id: { $ne: loggedInUserId }, isDemoGuest: { $ne: true } })
+      .select("-password")
+      .lean();
 
     // 2. Aggregate last message timestamp for each conversation involving loggedInUserId
     const lastMessages = await Message.aggregate([
       {
         $match: {
           $or: [{ senderId: loggedInObjId }, { receiverId: loggedInObjId }],
+          groupId: null,
         },
       },
       {
@@ -36,6 +39,9 @@ export const getUsersForSidebar = async (req, res) => {
             ],
           },
           lastMessageTime: { $first: "$createdAt" },
+          lastMessageText: { $first: "$text" },
+          lastMessageImage: { $first: "$image" },
+          lastMessageSenderId: { $first: "$senderId" },
         },
       },
     ]);
@@ -44,20 +50,34 @@ export const getUsersForSidebar = async (req, res) => {
     const lastMsgMap = {};
     lastMessages.forEach((item) => {
       if (item._id) {
-        lastMsgMap[item._id.toString()] = item.lastMessageTime;
+        lastMsgMap[item._id.toString()] = item;
       }
     });
 
-    // 3. Attach lastMessageTime to each user object
-    const usersWithTimestamp = users.map((user) => ({
-      ...user,
-      lastMessageTime: lastMsgMap[user._id.toString()] || user.createdAt,
-    }));
+    // 3. Attach last message time + preview to each user object (for the sidebar)
+    const usersWithTimestamp = users.map((user) => {
+      const last = lastMsgMap[user._id.toString()];
+      return {
+        ...user,
+        lastMessageTime: last?.lastMessageTime || user.createdAt,
+        lastMessage: last
+          ? {
+              text: last.lastMessageText || (last.lastMessageImage ? "📷 Photo" : ""),
+              senderId: last.lastMessageSenderId,
+              createdAt: last.lastMessageTime,
+            }
+          : null,
+      };
+    });
 
     // 4. Sort: Keep bot pinned at the top (isBot: true first), then human users sorted by lastMessageTime descending
     usersWithTimestamp.sort((a, b) => {
       if (a.isBot && !b.isBot) return -1;
       if (!a.isBot && b.isBot) return 1;
+
+      // People you have actually chatted with come first, most recent on top
+      if (a.lastMessage && !b.lastMessage) return -1;
+      if (!a.lastMessage && b.lastMessage) return 1;
 
       const timeA = new Date(a.lastMessageTime || 0).getTime();
       const timeB = new Date(b.lastMessageTime || 0).getTime();
@@ -129,7 +149,7 @@ export const sendMessage = async (req, res) => {
 
     // If message is sent to AI bot, generate AI reply asynchronously
     if (receiverId.toString() === BOT_USER_ID) {
-      handleBotReply(senderId, text);
+      handleBotReply(senderId, text, newMessage._id);
     }
   } catch (error) {
     console.log("Error in sendMessage controller: ", error.message);
@@ -155,14 +175,15 @@ async function attachEmbeddingInBackground(messageId, text) {
 /**
  * Handles async streaming AI response generation & socket events for SayHii AI bot.
  */
-async function handleBotReply(userObjectId, userText) {
+async function handleBotReply(userObjectId, userText, userMessageId) {
   const userIdStr = userObjectId.toString();
   const userSocketId = getReceiverSocketId(userIdStr);
   const tempMessageId = `temp-ai-${Date.now()}`;
+  let quotaCheck = null;
 
   try {
     // Check AI daily quota for SayHii Bot chat
-    const quotaCheck = await checkAndIncrementAiQuota(userObjectId);
+    quotaCheck = await checkAndIncrementAiQuota(userObjectId);
     if (!quotaCheck.allowed) {
       const limitText = `⚠️ ${quotaCheck.message}`;
       const limitMessage = new Message({
@@ -180,8 +201,11 @@ async function handleBotReply(userObjectId, userText) {
       }
       return;
     }
-    // 1. Fetch last 10 messages between user and bot for context
+    // 1. Fetch the previous 10 messages between user and bot for context.
+    // The new message is excluded here because it is passed separately below
+    // (otherwise the model would see it twice).
     const recentMessages = await Message.find({
+      _id: { $ne: userMessageId },
       $or: [
         { senderId: userObjectId, receiverId: BOT_USER_ID },
         { senderId: BOT_USER_ID, receiverId: userObjectId },
@@ -231,6 +255,7 @@ async function handleBotReply(userObjectId, userText) {
     }
   } catch (error) {
     console.error("Error in handleBotReply:", error.message);
+    if (quotaCheck?.allowed) await refundAiQuota(userObjectId);
 
     // Fallback response handling so UI does not hang
     const fallbackText = "Sorry, I'm having trouble responding right now.";

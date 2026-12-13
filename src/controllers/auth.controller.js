@@ -2,6 +2,7 @@ import { generateToken } from "../lib/utils.js";
 import User from "../models/user.model.js";
 import bcrypt from "bcryptjs";
 import cloudinary from "../lib/cloudinary.js";
+import { createDemoGuest, cleanupExpiredDemoGuests } from "../lib/demo.service.js";
 
 export const signup = async (req, res) => {
   const { fullName, email, password } = req.body;
@@ -120,5 +121,28 @@ export const checkAuth = (req, res) => {
   } catch (error) {
     console.log("Error in checkAuth controller", error.message);
     res.status(500).json({ message: "Internal Server Error" });
+  }
+};
+
+/**
+ * One-click demo: creates a temporary guest account pre-filled with sample chats
+ * and signs it in. Guests older than 24h are cleaned up on the next demo login.
+ */
+export const demoLogin = async (req, res) => {
+  try {
+    cleanupExpiredDemoGuests(); // fire-and-forget housekeeping
+    const guest = await createDemoGuest();
+    generateToken(guest._id, res);
+
+    res.status(201).json({
+      _id: guest._id,
+      fullName: guest.fullName,
+      email: guest.email,
+      profilePic: guest.profilePic,
+      isDemoGuest: true,
+    });
+  } catch (error) {
+    console.log("Error in demoLogin controller", error.message);
+    res.status(500).json({ message: "Couldn't start the demo right now. Please try again." });
   }
 };

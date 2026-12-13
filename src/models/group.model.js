@@ -38,6 +38,12 @@ const groupSchema = new mongoose.Schema(
         ref: "User",
       },
     ],
+    // Set for groups created for a demo guest, so they can be cleaned up with the guest
+    demoOwner: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
     lastMessage: {
       text: { type: String, default: "" },
       sender: { type: mongoose.Schema.Types.ObjectId, ref: "User" },

@@ -40,6 +40,16 @@ const taskSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    // Which conversation the task came from (contact userId for DMs, groupId for groups)
+    conversationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+    conversationType: {
+      type: String,
+      enum: ["direct", "group", null],
+      default: null,
+    },
   },
   { timestamps: true }
 );
