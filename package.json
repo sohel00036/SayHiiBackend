@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "nodemon src/index.js",
     "start": "node src/index.js",
-    "create-vector-index": "node src/scripts/createVectorIndex.js"
+    "create-vector-index": "node src/scripts/createVectorIndex.js",
+    "eval": "node src/evals/run.js"
   },
   "keywords": [],
   "author": "",
@@ -16,6 +17,8 @@
     "@google/genai": "^2.23.0",
     "@langchain/core": "^1.2.12",
     "@langchain/google-genai": "^2.3.2",
+    "@langchain/langgraph": "^1.8.0",
+    "@langchain/langgraph-checkpoint-mongodb": "~1.5.2",
     "bcryptjs": "^2.4.3",
     "cloudinary": "^2.5.1",
     "cookie-parser": "^1.4.7",

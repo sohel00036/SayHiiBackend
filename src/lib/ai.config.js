@@ -19,13 +19,38 @@ export function getGeminiApiKey() {
 /**
  * Returns a LangChain chat model. Lower temperature for analytical skills
  * (summaries, task extraction, routing), higher for creative ones (drafts).
+ *
+ * `fast: true` keeps the model's "thinking" step small for quick decisions that don't
+ * need it (routing, reviewing, triage, style memory).
+ * Retries are capped so a Gemini outage fails in seconds instead of hanging.
  */
-export function getChatModel({ temperature = 0.3 } = {}) {
+export function getChatModel({ temperature = 0.3, fast = false } = {}) {
+  const model = process.env.GEMINI_MODEL || GEMINI_MODEL;
+  // Thinking budgets only apply to the 2.5 Flash family.
+  const canLimitThinking = /2\.5-flash/.test(model);
   return new ChatGoogleGenerativeAI({
-    model: process.env.GEMINI_MODEL || GEMINI_MODEL,
+    model,
     apiKey: getGeminiApiKey(),
     temperature,
+    maxRetries: 2,
+    ...(fast && canLimitThinking ? FAST_SETTINGS : {}),
   });
+}
+
+/**
+ * Why not a budget of 0: the LangChain client silently drops `thinkingBudget: 0` for
+ * "gemini-2.5-flash", and with no budget the model sometimes thinks until it runs out of
+ * tokens (the planner hung on "catch me up" 4 times out of 5). A small explicit budget
+ * stopped that (5/5 in about 0.7s). The output cap makes any runaway fail in seconds.
+ */
+const FAST_SETTINGS = { thinkingConfig: { thinkingBudget: 128 }, maxOutputTokens: 2048 };
+
+/** Upper bound for one model call, retries included, so a hung request fails instead of stalling a run. */
+export const AI_CALL_TIMEOUT_MS = 60_000;
+
+/** A chat model whose output is parsed into `schema`, with the call timeout applied. */
+export function getStructuredModel(schema, name, options = {}) {
+  return getChatModel(options).withStructuredOutput(schema, { name }).withConfig({ timeout: AI_CALL_TIMEOUT_MS });
 }
 
 /**

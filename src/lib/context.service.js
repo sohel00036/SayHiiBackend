@@ -179,6 +179,63 @@ export async function getStyleSamples(userId, limit = 25) {
     .filter((t) => t.length > 1 && t.length < 400);
 }
 
+/**
+ * Conversations where someone else spoke last, i.e. still waiting on the user (Triage agent input).
+ * Looks at the last `days` days, skips the AI bot, newest first.
+ * @returns {Promise<Array<{conversation:{type,id,name}, messages:Array, lastAt:Date}>>}
+ */
+export async function findWaitingConversations(userId, { days = 14, maxConversations = 8, perConversation = 4 } = {}) {
+  const me = toObjectId(userId);
+  const bot = toObjectId(BOT_USER_ID);
+  const groups = await Group.find({ members: me }).select("_id name").lean();
+  const groupNames = new Map(groups.map((g) => [g._id.toString(), g.name]));
+
+  const docs = await Message.find({
+    createdAt: { $gte: new Date(Date.now() - days * 24 * 60 * 60 * 1000) },
+    $or: [
+      { receiverId: me, senderId: { $ne: bot } },
+      { senderId: me, groupId: null, receiverId: { $ne: bot } },
+      { groupId: { $in: groups.map((g) => g._id) } },
+    ],
+  })
+    .sort({ createdAt: -1 })
+    .limit(500)
+    .populate("senderId", "fullName")
+    .lean();
+
+  // Walk newest-first; per conversation, collect incoming messages until the user's own last message.
+  const byKey = new Map();
+  for (const doc of docs) {
+    const msg = toContextMessage(doc, userId);
+    const key = msg.groupId ? `g:${msg.groupId}` : `u:${msg.isMe ? msg.receiverId : msg.senderId}`;
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = {
+        conversation: msg.groupId
+          ? { type: "group", id: msg.groupId, name: groupNames.get(msg.groupId) || "Group" }
+          : { type: "direct", id: msg.isMe ? msg.receiverId : msg.senderId, name: msg.isMe ? null : msg.senderName },
+        messages: [],
+        closed: false,
+        lastAt: msg.createdAt,
+      };
+      byKey.set(key, entry);
+    }
+    if (entry.closed) continue;
+    if (msg.isMe) {
+      entry.closed = true;
+      continue;
+    }
+    if (!entry.conversation.name) entry.conversation.name = msg.senderName;
+    if (entry.messages.length < perConversation) entry.messages.unshift(msg);
+  }
+
+  return [...byKey.values()]
+    .filter((e) => e.messages.length > 0 && e.conversation.name)
+    .sort((a, b) => new Date(b.lastAt) - new Date(a.lastAt))
+    .slice(0, maxConversations)
+    .map(({ conversation, messages, lastAt }) => ({ conversation, messages, lastAt }));
+}
+
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**

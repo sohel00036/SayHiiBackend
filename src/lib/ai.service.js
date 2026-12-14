@@ -147,13 +147,14 @@ const SENDER_RECEIVER_LOOKUP = [
  * excluding conversations with the AI bot.
  *
  * Strategy (most to least preferred):
+ *  0. If the user's whole history is small (readAllUnder), return all of it: reading beats ranking
  *  1. Atlas $vectorSearch on "vector_index" (fast, needs the Atlas index; see scripts/createVectorIndex.js)
  *  2. In-app cosine similarity over stored embeddings (works without any Atlas index)
  *  3. Most recent messages (only when no embeddings exist at all)
  *
- * @returns {Promise<{ messages: Array, retrieval: "atlas-vector" | "local-vector" | "recent" }>}
+ * @returns {Promise<{ messages: Array, retrieval: "full" | "atlas-vector" | "local-vector" | "recent" }>}
  */
-export async function searchMessages({ userId, query, limit = 12 }) {
+export async function searchMessages({ userId, query, limit = 12, readAllUnder = 0 }) {
   const userObjId = new mongoose.Types.ObjectId(userId.toString());
   const botObjId = new mongoose.Types.ObjectId(BOT_USER_ID);
   const groupIds = (await Group.find({ members: userObjId }).select("_id").lean()).map((g) => g._id);
@@ -165,6 +166,16 @@ export async function searchMessages({ userId, query, limit = 12 }) {
       ...(groupIds.length ? [{ groupId: { $in: groupIds } }] : []),
     ],
   };
+
+  // 0. Small history: the model can read every message, so nothing relevant gets ranked out
+  if (readAllUnder > 0) {
+    const textFilter = { ...scopeFilter, text: { $exists: true, $ne: "" } };
+    const total = await Message.countDocuments(textFilter, { limit: readAllUnder + 1 });
+    if (total <= readAllUnder) {
+      const all = await Message.aggregate([{ $match: textFilter }, { $sort: { createdAt: -1 } }, ...SENDER_RECEIVER_LOOKUP]);
+      return { messages: all, retrieval: "full" };
+    }
+  }
 
   const queryVector = await generateEmbedding(query);
 
@@ -224,4 +235,54 @@ export async function searchMessages({ userId, query, limit = 12 }) {
     ...SENDER_RECEIVER_LOOKUP,
   ]);
   return { messages: recent, retrieval: "recent" };
+}
+
+/**
+ * Small-to-big retrieval. A single search hit ("5:30 is brutal, what should I bring?") often only
+ * makes sense next to the messages around it ("Saturday trek is ON"), so this adds up to `before`
+ * and `after` neighbours of each hit from the same conversation. Best hits are expanded first and
+ * the result is capped at `maxTotal` messages. Hits keep their order; neighbours are appended.
+ */
+export async function expandWithNeighbors({ userId, messages, before = 2, after = 1, maxTotal = 36 }) {
+  if (!messages.length || messages.length >= maxTotal) return messages;
+  const me = new mongoose.Types.ObjectId(userId.toString());
+  const seen = new Set(messages.map((m) => m._id.toString()));
+
+  const sameConversation = (m) => {
+    if (m.groupId) return { groupId: m.groupId };
+    const other = m.senderId?.toString() === me.toString() ? m.receiverId : m.senderId;
+    if (!other) return null;
+    return {
+      groupId: null, // matches DMs whether groupId is null or missing
+      $or: [
+        { senderId: me, receiverId: other },
+        { senderId: other, receiverId: me },
+      ],
+    };
+  };
+
+  const perHit = await Promise.all(
+    messages.map(async (m) => {
+      const filter = sameConversation(m);
+      if (!filter) return [];
+      const [prev, next] = await Promise.all([
+        Message.find({ ...filter, createdAt: { $lt: m.createdAt } }).sort({ createdAt: -1 }).limit(before).select("_id").lean(),
+        Message.find({ ...filter, createdAt: { $gt: m.createdAt } }).sort({ createdAt: 1 }).limit(after).select("_id").lean(),
+      ]);
+      return [...prev, ...next].map((d) => d._id);
+    })
+  );
+
+  const extraIds = [];
+  for (const id of perHit.flat()) {
+    const key = id.toString();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    extraIds.push(id);
+    if (messages.length + extraIds.length >= maxTotal) break;
+  }
+  if (!extraIds.length) return messages;
+
+  const neighbours = await Message.aggregate([{ $match: { _id: { $in: extraIds } } }, ...SENDER_RECEIVER_LOOKUP]);
+  return [...messages, ...neighbours.map((d) => ({ ...d, neighbour: true }))];
 }

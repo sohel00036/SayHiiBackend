@@ -1,4 +1,5 @@
-import { runAgent } from "../lib/agent.service.js";
+import crypto from "crypto";
+import { streamCopilot, deleteCopilotThread } from "../agents/graph.js";
 import { summarizeConversation, extractTasks, generateReplyDrafts, answerQuestion } from "../lib/copilot.service.js";
 import { resolveConversation, ConversationAccessError } from "../lib/context.service.js";
 import {
@@ -67,15 +68,56 @@ export const askAIAboutChats = async (req, res) => {
 };
 
 /**
+ * Runs the Copilot graph to completion without streaming (legacy JSON API).
+ * Proposed tasks are approved automatically, matching the old behaviour.
+ */
+async function runCopilotOnce({ userId, userName, query, conversation }) {
+  const threadId = `once-${crypto.randomUUID()}`;
+  const base = { userId, userName, threadId };
+  let result = null;
+  let pending = null;
+  for await (const event of streamCopilot({ ...base, request: { action: null, text: query }, conversation })) {
+    if (event.type === "result") result = event.result;
+    if (event.type === "interrupt") pending = event;
+  }
+  if (!result && pending) {
+    const selected = (pending.tasks || []).map((_, i) => i);
+    for await (const event of streamCopilot({ ...base, resume: { selected } })) {
+      if (event.type === "result") result = event.result;
+    }
+  }
+  await deleteCopilotThread({ userId, threadId }).catch(() => {});
+  if (!result) throw new Error("Copilot run did not finish");
+  return result;
+}
+
+/**
  * POST /api/ai/agent  { query, contactId?, groupId? }
- * Free-form instruction; the agent decides which skills to run.
+ * Free-form instruction; the multi-agent Copilot decides which agents to run.
+ * (The app uses the streaming /copilot/run endpoint; this one returns plain JSON.)
  */
 export const agentChat = async (req, res) => {
   const query = req.body.query || req.body.instruction;
   if (!requireText(query, res, "Please type an instruction.")) return;
-  return runAiAction(req, res, "that request", ({ userId, userName, conversation }) =>
-    runAgent({ userId, userName, query: query.trim(), activeConversation: conversation })
-  );
+  return runAiAction(req, res, "that request", async ({ userId, userName, conversation }) => {
+    const r = await runCopilotOnce({ userId, userName, query: query.trim(), conversation });
+    if (r.errors?.length && !r.drafts && !r.summary && !r.answers && !r.tasks && !r.triage) {
+      throw new Error(r.errors.map((e) => e.message).join("; "));
+    }
+    return {
+      action: r.plan?.agents?.length === 1 ? r.plan.agents[0] : r.plan?.agents?.length ? "multi_step" : "answer",
+      agentsUsed: r.plan?.agents || [],
+      response: r.text,
+      drafts: r.drafts,
+      replyingTo: r.replyingTo,
+      review: r.review,
+      tasks: r.tasks?.added || null,
+      summary: r.summary,
+      sources: r.sources,
+      triage: r.triage,
+      conversation: r.conversation,
+    };
+  });
 };
 
 /**
@@ -88,9 +130,11 @@ export const getReplyDrafts = async (req, res) => {
     return res.status(400).json({ message: "Open a chat to get reply suggestions." });
   }
   if (mode === "improve" && !requireText(text, res, "Type a message first, then tap improve.")) return;
-  return runAiAction(req, res, "the reply suggestions", ({ userId, userName, conversation }) =>
-    generateReplyDrafts({ userId, userName, conversation, mode, text, instruction })
-  );
+  return runAiAction(req, res, "the reply suggestions", async ({ userId, userName, conversation }) => {
+    // eslint-disable-next-line no-unused-vars
+    const { context, ...drafts } = await generateReplyDrafts({ userId, userName, conversation, mode, text, instruction });
+    return drafts;
+  });
 };
 
 /**
